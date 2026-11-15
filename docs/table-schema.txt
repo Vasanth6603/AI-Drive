@@ -1,0 +1,156 @@
+AI DRIVE ASSISTANT — PROPOSED DATABASE TABLE SCHEMA
+===================================================
+
+Status: logical design for review. This is not yet an executable migration.
+PostgreSQL + pgvector is the agreed direction. Use UUID primary keys and
+UTC timestamptz values. All user-owned rows carry owner_user_id. Authorization
+must be enforced in application queries and, before multi-user deployment,
+reinforced with PostgreSQL Row-Level Security (RLS) where practical.
+
+1. users
+--------
+id                  UUID PRIMARY KEY
+email               CITEXT NOT NULL UNIQUE
+password_hash       TEXT NOT NULL
+is_active           BOOLEAN NOT NULL DEFAULT TRUE
+email_verified_at   TIMESTAMPTZ NULL        [verification policy open]
+created_at          TIMESTAMPTZ NOT NULL
+updated_at          TIMESTAMPTZ NOT NULL
+
+Never store plaintext passwords. Use a modern adaptive password hash. Do not
+log password values, password hashes, tokens, or authentication secrets.
+
+2. folders
+----------
+id                  UUID PRIMARY KEY
+owner_user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE
+parent_folder_id    UUID NULL REFERENCES folders(id) ON DELETE CASCADE
+name                TEXT NOT NULL
+created_at          TIMESTAMPTZ NOT NULL
+updated_at          TIMESTAMPTZ NOT NULL
+
+Indexes: (owner_user_id, parent_folder_id), and unique sibling name per owner
+and parent. Root folder representation is an implementation choice. Validate
+that parent and child belong to the same owner.
+
+3. files
+--------
+id                  UUID PRIMARY KEY
+owner_user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE
+folder_id           UUID NULL REFERENCES folders(id) ON DELETE SET NULL
+original_name       TEXT NOT NULL
+media_type          TEXT NOT NULL
+format              TEXT NOT NULL             [DOCX/TXT/PDF/XLSX/CSV]
+byte_size           BIGINT NOT NULL CHECK (byte_size >= 0)
+storage_key         TEXT NOT NULL UNIQUE       [opaque adapter key, not path]
+sha256              CHAR(64) NOT NULL
+processing_status   TEXT NOT NULL              [queued/processing/ready/failed]
+processing_error    TEXT NULL                  [safe category, no extracted text]
+deleted_at          TIMESTAMPTZ NULL            [trash semantics open]
+created_at          TIMESTAMPTZ NOT NULL
+updated_at          TIMESTAMPTZ NOT NULL
+
+Indexes: (owner_user_id, folder_id), (owner_user_id, created_at),
+(owner_user_id, processing_status), and owner-scoped name search. Enforce the
+10 MiB upload limit in the API and re-check byte size while streaming.
+
+4. file_artifacts
+-----------------
+id                  UUID PRIMARY KEY
+owner_user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE
+source_file_id      UUID NOT NULL REFERENCES files(id) ON DELETE CASCADE
+kind                TEXT NOT NULL              [converted/translated/generated]
+original_name       TEXT NOT NULL
+format              TEXT NOT NULL
+media_type          TEXT NOT NULL
+byte_size           BIGINT NOT NULL CHECK (byte_size >= 0)
+storage_key         TEXT NOT NULL UNIQUE
+created_by_job_id   UUID NULL
+created_at          TIMESTAMPTZ NOT NULL
+
+Every artifact is separately authorized and remains associated with its owner.
+The original file is never overwritten by translation. Define lifecycle,
+downloads, deletion, and quota rules before implementation.
+
+5. document_chunks
+------------------
+id                  UUID PRIMARY KEY
+owner_user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE
+file_id             UUID NOT NULL REFERENCES files(id) ON DELETE CASCADE
+chunk_index         INTEGER NOT NULL CHECK (chunk_index >= 0)
+text                TEXT NOT NULL
+content_hash        CHAR(64) NOT NULL
+location            JSONB NOT NULL DEFAULT '{}'::jsonb
+embedding           VECTOR(<configured_dimension>) NULL
+created_at          TIMESTAMPTZ NOT NULL
+
+UNIQUE (file_id, chunk_index). Keep file/page/sheet/row context in location
+only when useful. Embedding model and dimension are open; do not hard-code the
+placeholder dimension into a migration until a model is selected. Add a
+user/file filtering index and a vector index suited to the chosen distance and
+dataset size. Ensure owner filtering occurs before retrieved text reaches AI.
+
+6. processing_jobs
+------------------
+id                  UUID PRIMARY KEY
+owner_user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE
+file_id             UUID NULL REFERENCES files(id) ON DELETE CASCADE
+artifact_id         UUID NULL REFERENCES file_artifacts(id) ON DELETE CASCADE
+job_type            TEXT NOT NULL              [extract/index/convert/translate/generate]
+status              TEXT NOT NULL              [queued/running/succeeded/failed]
+attempt_count       INTEGER NOT NULL DEFAULT 0
+idempotency_key     TEXT NOT NULL
+safe_error_code     TEXT NULL
+started_at          TIMESTAMPTZ NULL
+finished_at         TIMESTAMPTZ NULL
+created_at          TIMESTAMPTZ NOT NULL
+updated_at          TIMESTAMPTZ NOT NULL
+
+UNIQUE (owner_user_id, idempotency_key). Job payloads must not contain secrets
+or unnecessary document content. If a queue backend is introduced, this table
+can remain the durable job record.
+
+7. audit_events
+---------------
+id                  UUID PRIMARY KEY
+owner_user_id       UUID NULL REFERENCES users(id) ON DELETE SET NULL
+actor_user_id       UUID NULL REFERENCES users(id) ON DELETE SET NULL
+event_type          TEXT NOT NULL
+resource_type       TEXT NULL
+resource_id         UUID NULL
+outcome             TEXT NOT NULL              [success/denied/failure]
+safe_details        JSONB NOT NULL DEFAULT '{}'::jsonb
+created_at          TIMESTAMPTZ NOT NULL
+
+Record security-relevant actions and outcomes. safe_details must use an
+allowlist and exclude document text, prompts, credentials, and raw exception
+traces. Define retention/access before production.
+
+8. conversations and messages (optional MVP persistence; decision open)
+-----------------------------------------------------------------------
+If persistent conversations are included, both tables must have owner_user_id.
+Messages should reference source file IDs/names as structured metadata, not
+copy full retrieved document passages into audit logs. Define deletion and
+retention with the conversation product decision.
+
+RELATIONSHIP SUMMARY
+--------------------
+users 1---N folders
+users 1---N files
+folders 1---N child folders
+folders 1---N files
+files 1---N document_chunks
+files 1---N file_artifacts
+users 1---N processing_jobs
+users 1---N audit_events
+
+IMPLEMENTATION RULES
+--------------------
+- This file is a design reference; Alembic migrations are the executable source
+  of truth once schema implementation begins.
+- Use composite constraints or application validation to ensure folder, file,
+  artifact, job, and chunk ownership cannot cross user boundaries.
+- Soft-delete/trash and permanent deletion policies are not yet finalized.
+- Apply ownership checks to reads, writes, search, downloads, and background
+  jobs. Workers must not trust a client-supplied owner ID.
+- RLS is recommended as defense in depth; it does not replace authorization.

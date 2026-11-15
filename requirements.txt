@@ -1,0 +1,2 @@
+# Convenience entry point for installing backend runtime dependencies.
+-r backend/requirements.txt
